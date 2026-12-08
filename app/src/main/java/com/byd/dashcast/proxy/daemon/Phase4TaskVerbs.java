@@ -213,7 +213,7 @@ public final class Phase4TaskVerbs {
         String target = (cmpFlat != null)
                 ? "-n " + cmpFlat
                 : "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p " + packageName;
-        String cmd = "am start-activity -S -W"
+        String cmd = startFlags(packageName)
                 + " --display " + displayId
                 + " --activity-no-animation"
                 + " " + target;
@@ -843,6 +843,19 @@ public final class Phase4TaskVerbs {
     // ─── Launch orchestration ─────────────────────────────────────────────
 
     /**
+     * The car's own Android Auto receiver hosts the live wireless AA session.
+     * Force-stopping it (am force-stop, or am start -S which force-stops first) kills the session
+     * and leaves the phone side as a zombie. For this package we only move the existing task.
+     */
+    private static boolean isLiveSessionApp(String pkg) {
+        return "com.byd.androidauto".equals(pkg);
+    }
+
+    private static String startFlags(String pkg) {
+        return isLiveSessionApp(pkg) ? "am start-activity -W" : "am start-activity -S -W";
+    }
+
+    /**
      * Full OpenBYD 2.0 launchAndForce sequence: am start → poll task id →
      * move + resize + focus, with an async watchdog that re-anchors the task if
      * it bounces back to display 0 (Waze FLAG_ACTIVITY_LAUNCH_ADJACENT).
@@ -868,9 +881,13 @@ public final class Phase4TaskVerbs {
             log.append(cleanFissionStacks(displayId));
 
             // Always force-stop: running task keeps existing stack's mode otherwise.
-            log.append("$ am force-stop ").append(packageName).append('\n');
-            String stopOut = execShell("am force-stop " + packageName, 3000);
-            log.append(stopOut == null ? "(no output)" : stopOut).append('\n');
+            if (isLiveSessionApp(packageName)) {
+                log.append("skip am force-stop for live-session app ").append(packageName).append('\n');
+            } else {
+                log.append("$ am force-stop ").append(packageName).append('\n');
+                String stopOut = execShell("am force-stop " + packageName, 3000);
+                log.append(stopOut == null ? "(no output)" : stopOut).append('\n');
+            }
 
             // Resolve component if caller didn't provide one.
             String cmpFlat = activityClass != null
@@ -901,7 +918,7 @@ public final class Phase4TaskVerbs {
 
             // Dilink5 Dashboard pattern: -S -W --windowingMode 5 --display N pkg/cls.
             if (cmpFlat != null) {
-                String cmd = "am start-activity -S -W"
+                String cmd = startFlags(packageName)
                         + " --windowingMode 5"
                         + " --display " + displayId
                         + " --activity-no-animation"
@@ -918,7 +935,7 @@ public final class Phase4TaskVerbs {
             // Do not repeat the same --windowingMode launch after the known BYD framework NPE:
             // it only recreates another poisoned split stack. Re-clean and go plain instead.
             if (!started && !freeformStackFailure) {
-                String cmd = "am start-activity -S -W"
+                String cmd = startFlags(packageName)
                         + " --windowingMode 5"
                         + " --display " + displayId
                         + " -a android.intent.action.MAIN"
@@ -1029,6 +1046,11 @@ public final class Phase4TaskVerbs {
 
     private static String startFissionWatchdog(String packageName, int initialTaskId,
                                                int targetDisplayId, int width, int height) {
+        if (isLiveSessionApp(packageName)) {
+            // no re-anchoring watchdog for the live Android Auto receiver. It
+            // adopted and shuffled AA tasks between displays during Stop, leaving AA at a wrong size.
+            return "WATCHDOG skipped pkg=" + packageName;
+        }
         final long generation = sWatchdogs.start(packageName);
         final FissionWatchdogPolicy policy = new FissionWatchdogPolicy();
         Thread watchdog = new Thread(() -> {
