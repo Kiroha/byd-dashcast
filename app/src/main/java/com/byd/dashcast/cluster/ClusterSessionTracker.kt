@@ -405,6 +405,34 @@ class ClusterSessionTracker(context: Context) {
     ) {
         val candidate = candidates[idx]
         val pkg = candidate.packageName
+        if (pkg == "com.byd.androidauto") {
+            // the car's Android Auto receiver hosts the live wireless AA session.
+            // It was already moved back to display 0 above; force-stopping/removing it kills the
+            // session and freezes AA until a head-unit reboot. Leave it running.
+            AppLogger.i(TAG, "evict: $pkg is a live-session app — skip force-stop")
+            // the moveTaskToDisplay above does not always take on the BYD head unit, so the AA
+            // task stays stranded on virtual display 1 (blank AA after Stop). Verify, and if needed run
+            // the two shell commands proven on the car: `am display move-stack <stack> 0` + `am task resize`.
+            sLandingExecutor.execute {
+                try {
+                    val loc = ProxyClient.findTaskLocationForPackage(pkg)
+                    if (loc.matchDisplay(0) != TaskLocation.DisplayMatch.ON_EXPECTED_DISPLAY &&
+                        loc.matchDisplay(0) != TaskLocation.DisplayMatch.ABSENT) {
+                        val out = ProxyClient.runShell(AA_RESTORE_CMD)
+                        AppLogger.i(TAG, "evict: AA restore (was display=${loc.displayId}) → $out")
+                    } else {
+                        AppLogger.i(TAG, "evict: AA already on display 0 / no task — nothing to do")
+                    }
+                } catch (t: Throwable) {
+                    AppLogger.w(TAG, "evict: AA restore failed: ${t.message}")
+                }
+                remove(pkg)
+                Handler(Looper.getMainLooper()).post {
+                    evictNext(svc, candidates, idx + 1, evictionStartedAt, onAllDone)
+                }
+            }
+            return
+        }
         if (!sEvictionGate.tryBeginDestructive(candidate.token)) {
             evictNext(svc, candidates, idx + 1, evictionStartedAt, onAllDone)
             return
@@ -459,6 +487,14 @@ class ClusterSessionTracker(context: Context) {
     }
 
     companion object {
+        /** Move the AA receiver's stack from the cluster virtual display back to display 0, full size. */
+        private const val AA_RESTORE_CMD =
+            "T=\$(dumpsys activity activities | grep -o 'TaskRecord{[^}]*A=com.byd.androidauto[^}]*StackId=[0-9]*' | head -1); " +
+            "S=\${T##*StackId=}; K=\$(echo \"\$T\" | sed 's/.*#\\([0-9]*\\) A=.*/\\1/'); " +
+            "W=\$(wm size | grep -o '[0-9]*x[0-9]*' | tail -1); " +
+            "[ -n \"\$S\" ] && am display move-stack \$S 0 && sleep 1 && " +
+            "am task resize \$K 0 0 \${W%x*} \${W#*x}; echo done S=\$S K=\$K W=\$W"
+
         private const val TAG = "ClusterSessionTracker"
         private const val MOVE_CALLBACK_TIMEOUT_MS = 30_000L
         private const val BLIND_EVICTION_TIMEOUT_MS = 30_000L
